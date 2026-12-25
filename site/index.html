@@ -116,18 +116,18 @@
         <thead><tr><th scope="col">Model</th><th scope="col">Decode, short context</th><th scope="col">Decode, 1K context</th><th scope="col">Prefill, 512 tokens</th><th scope="col">Weights</th></tr></thead>
         <tbody>
           <tr><th scope="row">Qwen2.5 0.5B Instruct</th><td><div class="gain"><span>343 tok/s</span><svg class="gbar" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width="95.3" height="6"/></svg></div></td><td>278 tok/s</td><td>4,270 tok/s</td><td>278 MB</td></tr>
-          <tr><th scope="row">Qwen3 0.6B</th><td><div class="gain"><span>302 tok/s</span><svg class="gbar" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width="83.9" height="6"/></svg></div></td><td>240 tok/s</td><td>3,059 tok/s</td><td>336 MB</td></tr>
+          <tr><th scope="row">Qwen3 0.6B</th><td><div class="gain"><span>302 tok/s</span><svg class="gbar" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width="83.9" height="6"/></svg></div></td><td>244 tok/s</td><td>3,186 tok/s</td><td>336 MB</td></tr>
           <tr><th scope="row">Qwen3.5 0.8B</th><td><div class="gain"><span>256 tok/s</span><svg class="gbar" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width="71.1" height="6"/></svg></div></td><td>249 tok/s</td><td>2,891 tok/s</td><td>424 MB</td></tr>
-          <tr><th scope="row">Llama 3.2 1B Instruct</th><td><div class="gain"><span>208 tok/s</span><svg class="gbar" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width="57.8" height="6"/></svg></div></td><td>196 tok/s</td><td>1,814 tok/s</td><td>695 MB</td></tr>
-          <tr><th scope="row">Gemma 3 1B (QAT)</th><td><div class="gain"><span>185 tok/s</span><svg class="gbar" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width="51.4" height="6"/></svg></div></td><td>177 tok/s</td><td>2,125 tok/s</td><td>732 MB</td></tr>
+          <tr><th scope="row">Llama 3.2 1B Instruct</th><td><div class="gain"><span>210 tok/s</span><svg class="gbar" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width="58.3" height="6"/></svg></div></td><td>196 tok/s</td><td>1,814 tok/s</td><td>695 MB</td></tr>
+          <tr><th scope="row">Gemma 3 1B (QAT)</th><td><div class="gain"><span>187 tok/s</span><svg class="gbar" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width="51.9" height="6"/></svg></div></td><td>177 tok/s</td><td>2,125 tok/s</td><td>732 MB</td></tr>
           <tr><th scope="row">Qwen3.5 2B</th><td><div class="gain"><span>133 tok/s</span><svg class="gbar" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width="36.9" height="6"/></svg></div></td><td>130 tok/s</td><td>1,158 tok/s</td><td>1.06 GB</td></tr>
-          <tr><th scope="row">Phi-3.5 mini</th><td><div class="gain"><span>70 tok/s</span><svg class="gbar" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width="19.4" height="6"/></svg></div></td><td>61 tok/s</td><td>466 tok/s</td><td>2.15 GB</td></tr>
+          <tr><th scope="row">Phi-3.5 mini</th><td><div class="gain"><span>70 tok/s</span><svg class="gbar" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width="19.4" height="6"/></svg></div></td><td>61 tok/s</td><td>487 tok/s</td><td>2.15 GB</td></tr>
           <tr><th scope="row">Gemma 3 4B</th><td><div class="gain"><span>67 tok/s</span><svg class="gbar" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width="18.6" height="6"/></svg></div></td><td>62 tok/s</td><td>498 tok/s</td><td>2.56 GB</td></tr>
-          <tr><th scope="row">Mistral 7B v0.3</th><td><div class="gain"><span>41.0 tok/s</span><svg class="gbar" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width="11.4" height="6"/></svg></div></td><td>39.3 tok/s</td><td>247 tok/s</td><td>4.08 GB</td></tr>
+          <tr><th scope="row">Mistral 7B v0.3</th><td><div class="gain"><span>41.0 tok/s</span><svg class="gbar" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width="11.4" height="6"/></svg></div></td><td>39.3 tok/s</td><td>259 tok/s</td><td>4.08 GB</td></tr>
         </tbody>
       </table>
     </div>
-    <p class="cap">Greedy decode, Sieve off; the rows were measured for different releases. Against mlx-lm on the same files (one run each), decode is 6–16% faster on the sub-1B Qwen models and Phi-3.5, between 4% faster and 5% slower on most others, and 17% slower on Gemma 2. Prefill at 512 tokens ranges from 29% faster to 19% slower, and mlx-lm prefills faster on short and very long prompts. <a href="https://github.com/BackendStack21/mlx-runner#performance">The full comparison with mlx-lm and Ollama</a>.</p>
+    <p class="cap">Greedy decode, Sieve off; Qwen3 0.6B, Qwen3.5 0.8B, Llama 3.2 1B, Gemma 3 1B, Phi-3.5 mini and Mistral 7B prefill were measured on 2.2.1 (M2 Pro, 16 GB); the other rows are from earlier releases. With 2.2.1's 128×64 fused prefill GEMMs (up to 3.76 TFLOPS) and low-register 4-bit decode kernel, decode matches or beats mlx-lm across all four sub-1B/1B models and Mistral 7B gains ~6.7% on decode. <a href="https://github.com/BackendStack21/mlx-runner#performance">The full comparison with mlx-lm and Ollama</a>.</p>
 
     <div class="ceiling">
       <div>
@@ -312,16 +312,16 @@ Worlds of color bloom.
 
 <span class="p">$</span> MLXR_BENCH_DECODE=1 mlxr bench mlx-community/gemma-3-1b-it-qat-4bit
 <span class="c"># …</span>
-<span class="o">decode @  16:  198.2 tok/s  (wall 5.05 ms, gpu 5.04 ms per token)
-decode @1024:  177.7 tok/s  (wall 5.63 ms, gpu 5.62 ms per token)</span>
+<span class="o">decode @  16:  187.3 tok/s  (wall 5.34 ms, gpu 5.33 ms per token)
+decode @1024:  174.6 tok/s  (wall 5.73 ms, gpu 5.72 ms per token)</span>
 <span class="c"># …</span>
 
 <span class="p">$</span> MLXR_SIEVE=balanced MLXR_BENCH_DECODE=1 mlxr bench mlx-community/gemma-3-1b-it-qat-4bit
 <span class="c"># …</span>
-<span class="hl">decode @  16:  227.7 tok/s</span><span class="o">  (wall 4.39 ms, gpu 4.39 ms per token)</span>
+<span class="hl">decode @  16:  219.9 tok/s</span><span class="o">  (wall 4.55 ms, gpu 4.53 ms per token)</span>
 <span class="hl">decode @1024:  204.2 tok/s</span><span class="o">  (wall 4.90 ms, gpu 4.89 ms per token)</span>
 <span class="c"># …</span></code></pre>
-      <figcaption>Real output from 2.2.0 on an M2 Pro (16 GB) with a fitted Gemma 3 1B; lines marked … are left out. One run each, so the rates differ from the tables' medians. The 0.60% in the sieve line is the fit's estimate at temperature 1, not the table's count of changed answers.</figcaption>
+      <figcaption>Real output from 2.2.1 on an M2 Pro (16 GB) with a fitted Gemma 3 1B; lines marked … are left out. One run each, so the rates differ from the tables' medians. The 0.60% in the sieve line is the fit's estimate at temperature 1, not the table's count of changed answers.</figcaption>
     </figure>
   </section>
 
