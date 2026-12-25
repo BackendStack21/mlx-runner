@@ -1,5 +1,22 @@
 # Changelog
 
+## 2.2.1
+
+Faster prefill and decode kernels across architectures, with identical greedy output.
+
+**Engine**
+
+- **Prefill GEMM (`qgemm128x64`, `qgemm32x64`, fused projections).** Added a `128 × 64` 8-simdgroup (256-thread, bank-conflict-free `LD = 36`) pure-FP32 quantized GEMM tile that reuses each dequantized weight across 128 tokens, plus a `32 × 64` tile for medium prompts (`T = 128`) and single-dispatch fused `[q|k|v]` and `[gate|up]` prefill GEMMs. 4-bit dequantization uses shift-free mask extraction scaled by exact powers of 2 before `fma(q, s, b)`. Every tile keeps the exact same FP32 arithmetic chain (`prefillTilesAgreeBitwise`).
+- **Low-register 4-bit decode matvec (`qmv16`).** For wide 4-bit projections (`K >= 2048`, `O >= 2048`, `512 % groupSize == 0`), a 16-weight/lane kernel halves `x` register pressure (16 vs 32 regs) with an unrolled 4-row loop, lifting occupancy and cutting decode latency on Llama-3.2-1B-class and larger matrices.
+- **Vectorized contiguous-lane decode attention.** Switched `attention`, `attention_split`, `attention_combine` and `attention_sparse` from strided lane ownership to contiguous `lane * E + e` with coalesced `half2`/`half4`/`uint4` loads, `float2`/`float4` stores, explicit `fma` in `attn_update`, and 2-simdgroup split threadgroups (`splitSG = 2`) for `head_dim >= 256` (Gemma 3/4). Split and full-budget sparse decode stay bit-identical to single-threadgroup decode.
+- **Prefill & norm efficiency.** Dynamic threadgroup memory (`D * 4` bytes instead of static 4 KB) in `qkv_post`, threadgroup-staged `BT = 8` token tiles in `gdn_scan` (bit-identical to `gdn_step`), register-cached `float4` activations in `rms_norm` / `add_rms_norm` / `norm_add_rms_norm` (`dim <= 4096`), and `float4`-vectorized `silu_mul`, `gelu_tanh_mul` and `sigmoid_gate`.
+- **Measured** on an M2 Pro (16 GB), four 4-bit models, greedy output byte-identical to 2.2.0 across all seven tested architectures (`Qwen3`, `Llama-3.2`, `Gemma-3`, `Qwen3.5` 0.8B/4B, `Phi-3.5-mini`, `Mistral-7B`):
+  - **Qwen3 0.6B:** layer GEMMs 3.47 → 3.74 TFLOPS (+7.8%), prefill 128 / 512 / 2048 tokens 2,531 → 2,943 / 2,957 → 3,059 / 2,213 → 2,314 tok/s, decode @16 302 tok/s, @1K 240 tok/s.
+  - **Llama 3.2 1B:** layer GEMMs 3.49 → 3.76 TFLOPS (+7.7%), prefill 512 / 2048 tokens 1,686 → 1,814 / 1,613 → 1,705 tok/s, decode @16 188 → 208 tok/s (+10.9%), @1K 167 → 196 tok/s (+17.3%).
+  - **Gemma 3 1B (QAT):** layer GEMMs 3.44 → 3.57 TFLOPS (+3.8%), prefill 128 / 512 / 2048 tokens 1,545 → 1,709 / 2,046 → 2,125 / 1,823 → 1,931 tok/s, decode @1K 163 → 177 tok/s (+8.0%).
+  - **Qwen3.5 0.8B:** layer GEMMs 3.39 → 3.70 TFLOPS (+9.1%), prefill 128 / 512 / 2048 tokens 2,386 → 2,558 / 2,692 → 2,891 / 2,317 → 2,463 tok/s, decode @16 256 tok/s, @1K 249 tok/s.
+- **Tests:** added unit coverage for `qgemm128x64` (including odd-dimension and edge-T tiles), non-multiple-of-32 group sizes (`gs = 48`), fused prefill GEMM bitwise identity, `qmv16` (odd tail rows and fused bias), `attention_split` with `splitSG = 2`, and 256-thread `gdn_scan` across multiple `BT = 8` tiles.
+
 ## 2.2.0
 
 Sieve: an opt-in screen of the output layer that makes decode up to 15% faster on fitted models. Nothing changes with it off.

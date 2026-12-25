@@ -163,24 +163,95 @@ struct MatmulKernelTests {
         }
     }
 
-    /// Both prefill tiles (and the short-prompt tiles) compute every output with the same chain of
-    /// operations, so a token's output does not depend on the batch it was computed in.
+    /// All prefill tiles (short-prompt 8/16, 32×32, 32×64, 64×64 and 128×64 including edge tiles)
+    /// compute every output with the same chain of operations, so a token's output does not depend
+    /// on the batch it was computed in.
     @Test func prefillTilesAgreeBitwise() throws {
-        let O = 2050, K = 1024
+        let O = 3074, K = 512
         let fx = try QuantFixture(O: O, K: K, bits: 4, gs: 64, seed: 3)
         var rng = RNG(s: 11)
-        let x = (0..<(256 * K)).map { _ in rng.float() }
+        let x = (0..<(260 * K)).map { _ in rng.float() }
         let xb = makeBuffer(x)
         func run(_ T: Int) throws -> [UInt32] {
             let yb = try GPU.shared.buffer(T * O * 4)
             runGPU { fx.linear.encode($0, x: xb, xStride: K, y: yb, yStride: O, T: T) }
             return readFloats(yb, T * O).map(\.bitPattern)
         }
-        #expect(Linear.useGemm64(T: 256, outDim: O) && !Linear.useGemm64(T: 96, outDim: O))
-        let full = try run(256)
-        for T in [9, 16, 33, 96] {
-            #expect(try run(T) == Array(full[..<(T * O)]), "T \(T) vs T 256")
+        #expect(Linear.useGemm128(T: 260, outDim: O) && Linear.useGemm128(T: 256, outDim: O))
+        #expect(Linear.useGemm64(T: 128, outDim: O) && !Linear.useGemm128(T: 128, outDim: O))
+        #expect(!Linear.useGemm64(T: 96, outDim: O))
+        let full = try run(260)
+        for T in [9, 16, 33, 96, 128, 256] {
+            #expect(try run(T) == Array(full[..<(T * O)]), "T \(T) vs T 260")
         }
+    }
+
+    /// Group sizes >= 32 that are not multiples of 32 (e.g. gs = 48) cross group boundaries inside
+    /// a 32-element K-tile and must still match the reference in qgemm and qgemm128x64.
+    @Test func prefillNonMultipleOf32GroupSizeMatchesReference() throws {
+        let K = 192, O = 3072, T = 256
+        let fx = try QuantFixture(O: O, K: K, bits: 4, gs: 48, seed: 17)
+        #expect(Linear.useGemm128(T: T, outDim: O))
+        var rng = RNG(s: 23)
+        let x = (0..<(T * K)).map { _ in rng.float() }
+        let xb = makeBuffer(x)
+        for batch in [33, 128, T] {
+            let yb = try GPU.shared.buffer(batch * O * 4)
+            runGPU { fx.linear.encode($0, x: xb, xStride: K, y: yb, yStride: O, T: batch) }
+            assertClose(readFloats(yb, batch * O), fx.reference(Array(x[..<(batch * K)]), T: batch, K: K),
+                        "gs=48 T=\(batch)")
+        }
+    }
+
+    /// Fused prefill GEMM ([q|k|v] and [gate|up]) agrees bitwise with separate projections across
+    /// every tile size (32×32, 32×64, 64×64, 128×64, and edge T).
+    @Test func fusedPrefillGemmMatchesSeparateBitwise() throws {
+        let K = 256
+        let parts = try [(2048, 1), (512, 2), (512, 3)].map {
+            try QuantFixture(O: $0.0, K: K, bits: 4, gs: 64, seed: UInt64($0.1))
+        }
+        let linears = parts.map(\.linear)
+        let total = linears.reduce(0) { $0 + $1.outDim }
+        var rng = RNG(s: 71)
+        let x = (0..<(260 * K)).map { _ in rng.float() }
+        let xb = makeBuffer(x)
+        for T in [33, 96, 128, 260] {
+            #expect(Linear.canFuseGemm(linears, T: T), "canFuseGemm T=\(T)")
+            let yf = try GPU.shared.buffer(T * total * 4)
+            let ys = try GPU.shared.buffer(T * total * 4)
+            runGPU { enc in
+                Linear.encodeFusedGemm(enc, linears, x: xb, xStride: K, y: yf, yStride: total, T: T)
+                var col = 0
+                for p in linears {
+                    p.encode(enc, x: xb, xStride: K, y: ys, yOffset: col * 4, yStride: total, T: T)
+                    col += p.outDim
+                }
+            }
+            #expect(readFloats(yf, T * total).map(\.bitPattern) == readFloats(ys, T * total).map(\.bitPattern),
+                    "fused vs separate prefill T=\(T)")
+        }
+    }
+
+    /// Low-register 4-bit decode kernel (qmv16, K >= 2048, O >= 2048): single matrix with odd tail
+    /// rows, f16/bf16 scales, multiple group sizes, and fused [A|B|C] with bias.
+    @Test func qmv16DecodeMatchesReference() throws {
+        let K = 2048
+        var rng = RNG(s: 83)
+        let x = (0..<K).map { _ in rng.float() }
+        let xb = makeBuffer(x)
+        for (gs, st) in [(32, DType.f16), (64, .bf16), (128, .f16)] {
+            let fx = try QuantFixture(O: 2050, K: K, bits: 4, gs: gs, scaleType: st, withBias: true, seed: UInt64(gs))
+            #expect(fx.linear.qmv16PSO != nil)
+            let yb = try GPU.shared.buffer(2050 * 4)
+            runGPU { fx.linear.encode($0, x: xb, xStride: K, y: yb, yStride: 2050, T: 1) }
+            assertClose(readFloats(yb, 2050), fx.reference(x, T: 1, K: K), tol: 5e-3, "qmv16 gs=\(gs) \(st)")
+        }
+        let parts = try [(1024, 1), (512, 2), (512, 3)].map {
+            try QuantFixture(O: $0.0, K: K, bits: 4, gs: 64, withBias: true, seed: UInt64(100 + $0.1))
+        }
+        let yb = try GPU.shared.buffer(2048 * 4)
+        runGPU { Linear.encodeFusedDecode($0, parts.map(\.linear), x: xb, y: yb) }
+        assertClose(readFloats(yb, 2048), parts.flatMap { $0.reference(x, T: 1, K: K) }, tol: 5e-3, "qmv16 fused bias")
     }
 
     /// K values that are not a multiple of the 4-bit decode kernel's 1024-wide pass: the 128/256/512
@@ -564,9 +635,9 @@ struct AttentionKernelTests {
         let decoded = try run("attention_\(e)_\(sg)\(cap)", threads: sg * 32, grid: (nH, 1), T: 1, offset: offset, q: q1)
         assertClose(decoded, ref1, "decode D=\(D)")
         do {
-            // Split decode: attention_split + attention_combine (query-head sub-groups for D >= 256).
+            // Split decode: attention_split + attention_combine (query-head sub-groups and 2 simdgroups/TG for D >= 256).
             let G = nH / nKV, gSub = e <= 4 ? G : min(G, 2)
-            let V = Transformer.attnSplitVirtualSG, NSG = Transformer.attnSplitSG
+            let V = Transformer.attnSplitVirtualSG, NSG = D >= 256 ? 2 : Transformer.attnSplitSG
             let part = try GPU.shared.buffer(nH * V * (D + 2) * 4)
             let out = try GPU.shared.buffer(nH * D * 4)
             let p = AttnParams(D: Int32(D), nH: Int32(nH), nKV: Int32(nKV), qStride: Int32(nH * D), maxSeq: Int32(maxSeq),

@@ -120,7 +120,7 @@ Each checkpoint above passes end-to-end generation and the prefill-versus-decode
 - **Gemma:** no tool calling and no Gemma 4 thinking mode (Gemma 4 runs with thinking off, its template's default). Sliding-window layers keep a ring of window + 512 K/V rows, so a chat whose shared prefix with the previous request ends more than 512 tokens before that request's end is processed from the start instead of reusing the cache.
 - **Qwen 3.5:** tool calls use its XML format (`<tool_call>` holding `<function=…>` and one `<parameter=…>` per argument); the server renders tools and history as its template does and returns the calls as OpenAI `tool_calls`, typed by each tool's parameter schema. No multi-token prediction. Its linear-attention layers keep a recurrent state that, unlike a KV cache, cannot be rolled back: the engine saves a checkpoint of it 8 tokens before the end of each prompt, so a chat follow-up (or a regenerated reply) resumes from there. A request that diverges from the previous one earlier than that is processed from the start. Speculative decoding (prompt lookup or a draft model) is off for these models. With Think turned on, the 0.8B and 2B often keep thinking without reaching an answer, as Qwen's model cards warn (Qwen recommends a presence penalty, which the engine does not implement yet); they answer directly by default.
 - **Chat templates:** the prompt format is detected (ChatML, Llama 3, Mistral, Phi-3, Gemma, Gemma 4) rather than executed as Jinja, so a model with an unusual template may get a near-match format.
-- **Prefill speed:** about 247 tok/s on a 7B model on an M2 Pro, against about 305 for mlx-lm on the same files. The 64×64 GEMM tile measures about 3.5 TFLOPS. Prompts shorter than about 128 tokens use the 32×32 tile and are further behind mlx-lm. Long prompts fall further behind, because prefill attention grows with the prompt: at 30K tokens mlx-lm prefills 1.4–2× faster (Mistral 7B: 107 against 202 tok/s, so 280 s against 149 s for the prompt). See [docs/sparse-decode-attention.md](docs/sparse-decode-attention.md#against-mlx-lm).
+- **Prefill speed:** about 247 tok/s on a 7B model on an M2 Pro, against about 305 for mlx-lm on the same files. The pure-FP32 `128×64` GEMM tile with fused `q/k/v` and `gate/up` projections reaches about 3.7 TFLOPS (3.76 TFLOPS on Llama 3.2 1B, 3.74 on Qwen3 0.6B); medium prompts around 128 tokens use a `32×64` tile, and shorter prompts use `32×32` or `8/16`-token tiles. Long prompts fall further behind, because prefill attention grows with the prompt: at 30K tokens mlx-lm prefills 1.4–2× faster (Mistral 7B: 107 against 202 tok/s, so 280 s against 149 s for the prompt). See [docs/sparse-decode-attention.md](docs/sparse-decode-attention.md#against-mlx-lm).
 - **Long-context decode against mlx-lm:** with sparse attention (the default) decode is level with mlx-lm at 8K on 7–14B models and 1.4–2.4× faster at 30K. Dense decode (`--sparse off`) is 3–11% behind mlx-lm on 7–14B models.
 - **Speculative decoding is opt-in and, for now, slower.** Prompt lookup (`mlxr run --spec`) and a draft model (`mlxr run --draft <model|auto>`, or the app's "Draft model" setting) both verify exactly, so greedy output is identical to a plain run. But verifying 3–8 drafted tokens costs about three decode steps on this GPU (the batched kernel is ALU-bound, see CHANGELOG 1.3.0), verifying 2 costs about 1.5, and Qwen3 0.6B's drafts for Qwen3 8B are accepted about 45% of the time on chat text: Qwen3 8B generates at 28 tok/s with the draft instead of 38. Both stay off by default until the verify kernel pays for them.
 - **Sieve is opt-in and changes output.** After `mlxr sieve <model>` has fitted a model once (one to six minutes), `--sieve balanced` (or the inspector's Sieve switch) screens the output layer with a low-rank sketch and computes exact scores for the likeliest rows only (SVD-softmax with a basis fitted to the model). Decode is 8–15% faster on models up to 4B with a large vocabulary, 4% on Qwen3 8B and under 1% on Phi 3.5 mini and Mistral 7B; the likeliest token is kept in 99.5–100% of test states (see [Sieve](#sieve) under Performance). Benchmark scores, perplexity, other sampler settings and long contexts were not measured. Models over 8B could not be fitted on 16 GB, and Sieve is not used with a draft model or prompt lookup. Off by default; without it nothing changes. See [docs/sieve-head.md](docs/sieve-head.md).
@@ -129,18 +129,18 @@ Each checkpoint above passes end-to-end generation and the prefill-versus-decode
 
 ## Performance
 
-Measured with `mlxr bench` on an **M2 Pro (16 GB)**. Decode is measured with greedy sampling, as generation runs it: the token is selected on the GPU and the next step is queued before the current one is read back, so these are also the rates the app and `mlxr run` reach. Sieve is off in every table except the one under [Sieve](#sieve). The tables were measured for different releases, so a model's figure can differ between them by run-to-run variation (Qwen3.5 0.8B the most: 271 tok/s here, 255 in the Sieve session); compare within a table.
+Measured with `mlxr bench` on an **M2 Pro (16 GB)**. Decode is measured with greedy sampling, as generation runs it: the token is selected on the GPU and the next step is queued before the current one is read back, so these are also the rates the app and `mlxr run` reach. Sieve is off in every table except the one under [Sieve](#sieve). The tables were measured for different releases, so a model's figure can differ between them by run-to-run variation (Qwen3 0.6B: 302 tok/s here, 288 in the Sieve session); compare within a table.
 
 | Model (4-bit) | Weights | Prefill (512 tok) | Decode @16 | Decode @1K ctx |
 |---|---|---|---|---|
 | Qwen2.5 0.5B Instruct | 278 MB | 4,270 tok/s | 343 tok/s | 278 tok/s |
-| Qwen3 0.6B | 336 MB | 3,020 tok/s | 286 tok/s | 234 tok/s |
-| Llama 3.2 1B Instruct | 695 MB | 1,720 tok/s | 202 tok/s | 185 tok/s |
+| Qwen3 0.6B | 336 MB | 3,059 tok/s | 302 tok/s | 240 tok/s |
+| Llama 3.2 1B Instruct | 695 MB | 1,814 tok/s | 208 tok/s | 196 tok/s |
 | Phi-3.5 mini | 2.15 GB | 466 tok/s | 70 tok/s | 61 tok/s |
 | Mistral 7B v0.3 | 4.08 GB | 247 tok/s | 41.0 tok/s | 39.3 tok/s |
-| Gemma 3 1B (QAT) | 732 MB | 2,070 tok/s | 189 tok/s | 173 tok/s |
+| Gemma 3 1B (QAT) | 732 MB | 2,125 tok/s | 185 tok/s | 177 tok/s |
 | Gemma 3 4B | 2.56 GB | 498 tok/s | 67 tok/s | 62 tok/s |
-| Qwen3.5 0.8B | 424 MB | 2,780 tok/s | 271 tok/s | 260 tok/s |
+| Qwen3.5 0.8B | 424 MB | 2,891 tok/s | 256 tok/s | 249 tok/s |
 | Qwen3.5 2B | 1.06 GB | 1,158 tok/s | 133 tok/s | 130 tok/s |
 
 **Compared with mlx-lm.** Same weight files on the same M2 Pro, mlx-lm 0.32.2 (mlx 0.32.4), one run each. Decode is 128 tokens at a short context for MLX Runner and `stream_generate` for mlx-lm, with greedy sampling. Prefill is a timed raw forward of 512 tokens from an empty cache.
@@ -260,16 +260,16 @@ longer writes a haiku: it opens the chat.
 How the engine works:
 
 - **Decode** (one token per step):
-  - q/k/v and gate/up are each one fused quantized matvec over several weight matrices, with bias folded in.
-  - Per-head RMSNorm, RoPE and the KV-cache append run as a single kernel.
-  - The residual add is fused with the next RMSNorm.
-  - Attention uses online softmax across 16 to 32 simdgroups; long contexts split it across threadgroups.
+  - q/k/v and gate/up are each one fused quantized matvec over several weight matrices, with bias folded in (plus a low-register 16-weight/lane kernel for wide 4-bit layers).
+  - Per-head RMSNorm, RoPE and the KV-cache append run as a single kernel with dynamic per-head threadgroup memory.
+  - The residual add is fused with the next RMSNorm, keeping activations in registers for hidden sizes up to 4,096.
+  - Attention uses vectorized contiguous-lane online softmax across 16 to 32 simdgroups; long contexts split it across threadgroups.
   - From 5,128 tokens of context, full-attention layers attend sparsely: each KV head scores 4-key blocks by their mean key and attends to the sink, the 2,048 best long-range keys and a 512-key window ([docs/sparse-decode-attention.md](docs/sparse-decode-attention.md)).
   - With Sieve on and the model fitted, the output layer is screened: a 4-bit low-rank sketch scores every vocabulary row, and the layer's own logit is computed for the likeliest rows only, up to 16,384 ([docs/sieve-head.md](docs/sieve-head.md)).
   - The token is selected on the GPU at the end of the same command buffer (repetition penalty, exact top-k, min-p, top-p, one seeded draw) and written to a token-history buffer that the next step's embedding lookup reads. The next step is therefore committed before the current one is read back, and the GPU never waits for sampling or detokenization.
 - **Prefill:**
-  - Quantized GEMMs on `simdgroup_matrix` tiles; each weight tile is dequantized once and shared by 32 tokens.
-  - Flash attention on simdgroup matrices: 8×8 tensor ops for Q·Kᵀ and P·V, with the softmax rescale done as a diagonal-matrix multiply.
+  - Quantized GEMMs on `simdgroup_matrix` tiles (up to `128×64`, with fused `q/k/v` and `gate/up` dispatches); each weight tile is dequantized once and shared by up to 128 tokens.
+  - Flash attention on simdgroup matrices: 8×8 tensor ops for Q·Kᵀ and P·V, and threadgroup-staged token tiles for Qwen 3.5 Gated DeltaNet scans.
 - **Chat:** prompt tokens shared with the previous request are skipped, so follow-up turns start almost instantly.
 
 ## Tests

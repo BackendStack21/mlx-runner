@@ -78,7 +78,7 @@ struct GatedDeltaNetTests {
     }
 
     /// Runs the kernels: `batches` = token counts per pass (1 = the decode kernel). Returns outputs and state.
-    func run(_ sh: Shape, _ proj: [Float], _ w: Weights, batches: [Int], lpr: Int) throws -> (out: [Float], state: [Float]) {
+    func run(_ sh: Shape, _ proj: [Float], _ w: Weights, batches: [Int], lpr: Int, scanSG: Int = 2) throws -> (out: [Float], state: [Float]) {
         let gpu = GPU.shared, D = Self.D
         let step = try gpu.pipeline("gdn_step_\(lpr)"), conv = try gpu.pipeline("gdn_conv"), prep = try gpu.pipeline("gdn_prep")
         let scan = try gpu.pipeline("gdn_scan_\(lpr)"), norm = try gpu.pipeline("gdn_norm")
@@ -107,7 +107,9 @@ struct GatedDeltaNetTests {
                 enc.dispatchThreadgroups(MTLSize(width: sh.Hk, height: n, depth: 1), threadsPerThreadgroup: MTLSize(width: 2 * D, height: 1, depth: 1))
                 enc.setComputePipelineState(scan)
                 enc.set(pb, 0, 0); enc.set(state, 0, 1); enc.params(p, 2)
-                enc.dispatchThreadgroups(MTLSize(width: D / (64 / lpr), height: sh.Hv, depth: 1), threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+                let rowsPerTG = scanSG * 32 / lpr
+                enc.dispatchThreadgroups(MTLSize(width: D / rowsPerTG, height: sh.Hv, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: scanSG * 32, height: 1, depth: 1))
                 enc.setComputePipelineState(norm)
                 enc.set(pb, 0, 0); enc.set(normW, 0, 1); enc.set(ob, 0, 2); enc.params(p, 3)
                 enc.dispatchThreadgroups(MTLSize(width: sh.Hv, height: n, depth: 1), threadsPerThreadgroup: MTLSize(width: D, height: 1, depth: 1))
@@ -122,7 +124,7 @@ struct GatedDeltaNetTests {
 
     @Test(arguments: [(2, 4), (1, 4), (2, 2)])
     func decodeBatchAndReferenceAgree(heads: (Int, Int)) throws {
-        let sh = Shape(Hk: heads.0, Hv: heads.1, T: 9)
+        let sh = Shape(Hk: heads.0, Hv: heads.1, T: 17)
         var rng = RNG(s: 0x9E3779B97F4A7C15 &+ UInt64(sh.Hv * 7 + sh.Hk))
         let proj = (0..<(sh.T * sh.cols)).map { _ in rng.next() * 2 }
         let w = Weights(convW: (0..<(4 * sh.convDim)).map { _ in rng.next() * 0.7 },
@@ -131,11 +133,13 @@ struct GatedDeltaNetTests {
         let ref = reference(sh, proj, w)
         for lpr in [4, 8] {
             let decode = try run(sh, proj, w, batches: Array(repeating: 1, count: sh.T), lpr: lpr)
-            // Batches that start mid-ring and end on a single decode step after a batch.
-            for split in [[sh.T], [5, 4], [2, 6, 1], [3, 1, 5]] {
-                let batch = try run(sh, proj, w, batches: split, lpr: lpr)
-                #expect(batch.out == decode.out, "outputs: batches \(split) vs decode, LPR \(lpr), heads \(heads)")
-                #expect(batch.state == decode.state, "state: batches \(split) vs decode, LPR \(lpr), heads \(heads)")
+            // Batches that cross multiple BT = 8 scan tiles, start mid-ring and end on a single decode step.
+            for scanSG in [2, 8] {
+                for split in [[sh.T], [9, 8], [2, 14, 1], [3, 1, 13]] {
+                    let batch = try run(sh, proj, w, batches: split, lpr: lpr, scanSG: scanSG)
+                    #expect(batch.out == decode.out, "outputs: batches \(split) vs decode, LPR \(lpr) SG \(scanSG), heads \(heads)")
+                    #expect(batch.state == decode.state, "state: batches \(split) vs decode, LPR \(lpr) SG \(scanSG), heads \(heads)")
+                }
             }
             let err = zip(decode.out, ref).map { abs(Double($0) - $1) / max(1, abs($1)) }.max()!
             #expect(err < 1e-4, "decode vs float64 reference: \(err) (LPR \(lpr), heads \(heads))")

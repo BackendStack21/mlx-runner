@@ -26,8 +26,11 @@ final class Linear {
     private var gemmPSO: MTLComputePipelineState?      // prefill tiles (simdgroup matrices)
     private var gemm8PSO: MTLComputePipelineState?     // 5...8 tokens: qgemm on an 8-token tile
     private var gemm16PSO: MTLComputePipelineState?    // 9...16 tokens: qgemm on a 16-token tile
+    private var gemm32x64PSO: MTLComputePipelineState? // medium prompts: 32 × 64 tiles
     private var gemm64PSO: MTLComputePipelineState?    // long prompts: 64 × 64 tiles
+    private var gemm128x64PSO: MTLComputePipelineState? // very long prompts: 128 × 64 tiles (256 threads)
     private(set) var qmvPSO: MTLComputePipelineState?  // fused decode kernel (bias folded in)
+    private(set) var qmv16PSO: MTLComputePipelineState? // 4-bit low-register 16-weights/lane decode kernel
     private(set) var qmvGatePSO: MTLComputePipelineState?  // decode with y = act(y) · e
     private(set) var qmvtPSO: MTLComputePipelineState?  // 4-bit, 2 tokens (speculative verification)
     private(set) var qmvxPSO: MTLComputePipelineState?  // 4-bit, 3...8 tokens (speculative verification, short prompts)
@@ -83,11 +86,17 @@ final class Linear {
                 if bits == 4 {
                     qmvxPSO = try gpu.pipeline("qmvx4_\(sfx)")
                     qmvtPSO = try gpu.pipeline("qmvt4_\(sfx)")
+                    if inDim >= 2048 && inDim % 512 == 0 && 512 % groupSize == 0 {
+                        qmv16PSO = try gpu.pipeline("qmv16_\(sfx)")
+                    }
                 }
             }
             if inDim % 32 == 0 {
                 gemmPSO = try gpu.pipeline("qgemm_\(bits)_\(sfx)")
+                gemm32x64PSO = try gpu.pipeline("qgemm32x64_\(bits)_\(sfx)")
                 gemm64PSO = try gpu.pipeline("qgemm64_\(bits)_\(sfx)")
+                let p128 = try gpu.pipeline("qgemm128x64_\(bits)_\(sfx)")
+                if p128.maxTotalThreadsPerThreadgroup >= 256 { gemm128x64PSO = p128 }
             }
             if inDim % 64 == 0 {  // the short-prompt tiles step K by 64
                 gemm8PSO = try gpu.pipeline("qgemms_\(bits)_\(sfx)_8")
@@ -158,7 +167,8 @@ final class Linear {
     /// other kernels: costs as much memory again as the scales and biases (1/9 of 4-bit g64 weights).
     /// Only 4-bit layers without bias whose input size is a multiple of 1024; others are left as they are.
     func makePairs() throws {
-        guard pairs == nil, bits == 4, bias == nil, inDim % 1024 == 0, groupSize % 32 == 0, qmvPSO != nil, outDim % 8 == 0,
+        guard pairs == nil, bits == 4, bias == nil, inDim % 1024 == 0, groupSize % 32 == 0, 1024 % groupSize == 0,
+              qmvPSO != nil, outDim % 8 == 0,
               let s = scales, let b = biases, let sfx = s.dtype.suffix, s.dtype.size == b.dtype.size else { return }
         // K = 1024: qmvq1 (x in registers, the next block's loads issued before the current block's
         // arithmetic); MLXR_QMVQ=0 keeps qmvp1k. Other multiples of 1024: qmvp.
@@ -209,8 +219,11 @@ final class Linear {
         // 2 tokens: scalar qmvt4 (per-token FMAs on weights unpacked once); 3...8: qmvx4 (8×8 MMA,
         // tokens padded to 8), whose cost hardly depends on T. Both are ALU-bound on an M2 Pro.
         let scalar = T == 2
+        let total = parts.reduce(0) { $0 + $1.outDim }
         let paired = T == 1 && parts.allSatisfy { $0.qmvpPSO != nil }
-        enc.setComputePipelineState(paired ? f.qmvpPSO! : T == 1 ? f.qmvPSO! : scalar ? f.qmvtPSO! : f.qmvxPSO!)
+        let use16 = T == 1 && !paired && total >= 2048 && f.qmv16PSO != nil
+        let pso = paired ? f.qmvpPSO! : use16 ? f.qmv16PSO! : T == 1 ? f.qmvPSO! : scalar ? f.qmvtPSO! : f.qmvxPSO!
+        enc.setComputePipelineState(pso)
         for slot in 0..<3 {
             let p = parts[min(slot, parts.count - 1)]
             let base = slot == 0 ? 0 : 3 + slot * 3   // 0, 6, 9
@@ -223,7 +236,6 @@ final class Linear {
         enc.set(x, xOffset, 3)
         enc.set(y, yOffset, 4)
         enc.set(x, xOffset, 15)
-        let total = parts.reduce(0) { $0 + $1.outDim }
         let rowsPerTG = T == 1 ? qmvRowsPerThreadgroup : scalar ? qmvtRowsPerThreadgroup : qmvxRowsPerThreadgroup
         let threads = T == 1 || scalar ? qmvThreads : 32 * qmvxSimdgroups
         enc.params(MMParams(K: Int32(f.inDim), O: Int32(total), T: Int32(T), gs: Int32(f.groupSize), xStride: Int32(xStride), yStride: Int32(yStride),
@@ -231,9 +243,7 @@ final class Linear {
                             hasBias: f.bias != nil ? 1 : 0), 5)
         if paired {
             // K = 1024: a grid of at most max(4096, blocks / 16) threadgroups whose simdgroups keep x and loop
-            // over row blocks, prefetching the next (qmvq1): the layer matrices get one block per simdgroup
-            // (at most 1,028 threadgroups), lm_head 4,096 (~15 blocks each; 3,880 and 2,048 measured ~1%
-            // slower in the full step); otherwise one block per simdgroup.
+            // over row blocks, prefetching the next (qmvq1); otherwise one block per simdgroup.
             let blocks = (total + rowsPerTG - 1) / rowsPerTG
             let grid = f.inDim == 1024 ? min(blocks, Linear.pairsGrid ?? max(4096, blocks / 16)) : blocks
             enc.dispatchThreadgroups(MTLSize(width: grid, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
@@ -268,6 +278,52 @@ final class Linear {
         return rows64 * 5 <= rows32 * 6 && (T + 63) / 64 * ((outDim + 63) / 64) >= 64
     }
 
+    /// The 128 × 64 GEMM tile (8 simdgroups, 256 threads, LD = 36) reuses each weight across 128
+    /// tokens, halving weight bandwidth and dequantization work versus 64 × 64. Used when padding
+    /// stays within 1.2× of 64 × 64 and the tile grid avoids sparse tail waves (M2 Pro measurements).
+    static func useGemm128(T: Int, outDim: Int) -> Bool {
+        let rows128 = (T + 127) / 128 * 128, rows64 = (T + 63) / 64 * 64
+        let tiles = (T + 127) / 128 * ((outDim + 63) / 64)
+        return T >= 128 && rows128 * 5 <= rows64 * 6 && (tiles >= 96 || tiles == 64)
+    }
+
+    /// Can these layers be computed by one fused prefill GEMM dispatch?
+    static func canFuseGemm(_ parts: [Linear], T: Int) -> Bool {
+        guard T > 16, parts.count > 1, parts.count <= 3, let f = parts.first,
+              f.scales != nil, f.gemmPSO != nil, f.bias == nil else { return false }
+        let total = parts.reduce(0) { $0 + $1.outDim }
+        let align = (useGemm128(T: T, outDim: total) || useGemm64(T: T, outDim: total) || (total >= 512 && (T + 31) / 32 * ((total + 63) / 64) >= 32)) ? 64 : 32
+        return parts.allSatisfy { p in
+            p.bias == nil && p.bits == f.bits && p.groupSize == f.groupSize && p.inDim == f.inDim
+                && p.scales?.dtype == f.scales?.dtype && p.outDim % align == 0
+        }
+    }
+
+    /// One fused prefill GEMM dispatch computing [A | B | C] rows for T > 16 tokens.
+    static func encodeFusedGemm(_ enc: MTLComputeCommandEncoder, _ parts: [Linear], x: MTLBuffer, xOffset: Int = 0,
+                                xStride: Int, y: MTLBuffer, yOffset: Int = 0, yStride: Int, T: Int) {
+        let f = parts[0]
+        let total = parts.reduce(0) { $0 + $1.outDim }
+        let gemm: (pso: MTLComputePipelineState, rows: Int, cols: Int, threads: Int)
+        if useGemm128(T: T, outDim: total), let p = f.gemm128x64PSO { gemm = (p, 128, 64, 256) }
+        else if useGemm64(T: T, outDim: total), let p = f.gemm64PSO { gemm = (p, 64, 64, 128) }
+        else if total >= 512, (T + 31) / 32 * ((total + 63) / 64) >= 32, let p = f.gemm32x64PSO { gemm = (p, 32, 64, 128) }
+        else { gemm = (f.gemmPSO!, 32, 32, 128) }
+        enc.setComputePipelineState(gemm.pso)
+        for slot in 0..<3 {
+            let p = parts[min(slot, parts.count - 1)]
+            let base = slot == 0 ? 0 : 3 + slot * 3   // 0, 6, 9
+            enc.set(p.weight, base); enc.set(p.scales!, base + 1); enc.set(p.biases!, base + 2)
+        }
+        enc.set(x, xOffset, 3)
+        enc.set(y, yOffset, 4)
+        enc.params(MMParams(K: Int32(f.inDim), O: Int32(total), T: Int32(T), gs: Int32(f.groupSize),
+                            xStride: Int32(xStride), yStride: Int32(yStride),
+                            o1: Int32(parts[0].outDim), o2: Int32(parts.count > 1 ? parts[1].outDim : 0)), 5)
+        enc.dispatchThreadgroups(MTLSize(width: (total + gemm.cols - 1) / gemm.cols, height: (T + gemm.rows - 1) / gemm.rows, depth: 1),
+                                 threadsPerThreadgroup: MTLSize(width: gemm.threads, height: 1, depth: 1))
+    }
+
     /// y[t, :outDim] (row stride yStride, starting at yOffset bytes) = x[t] · Wᵀ (+ bias)
     func encode(_ enc: MTLComputeCommandEncoder, x: MTLBuffer, xOffset: Int = 0, xStride: Int,
                 y: MTLBuffer, yOffset: Int = 0, yStride: Int, T: Int) {
@@ -277,13 +333,15 @@ final class Linear {
         }
         // 5+ tokens (not handled by qmvx4 above): tiled GEMM beats the small-batch kernel. A full
         // tile is 32 tokens; short prompts use an 8- or 16-token tile instead of paying for 32,
-        // long ones a 64 × 64 tile (same arithmetic per output element in all of them).
-        var gemm: (pso: MTLComputePipelineState, rows: Int, cols: Int)?
+        // long ones a 64 × 64 or 128 × 64 tile (same arithmetic per output element in all of them).
+        var gemm: (pso: MTLComputePipelineState, rows: Int, cols: Int, threads: Int, fusedArgs: Bool)?
         if T > 4 {
-            if T <= 8, let p = gemm8PSO { gemm = (p, 8, 32) }
-            else if T <= 16, let p = gemm16PSO { gemm = (p, 16, 32) }
-            else if Linear.useGemm64(T: T, outDim: outDim), let p = gemm64PSO { gemm = (p, 64, 64) }
-            else if let p = gemmPSO { gemm = (p, 32, 32) }
+            if T <= 8, let p = gemm8PSO { gemm = (p, 8, 32, 128, false) }
+            else if T <= 16, let p = gemm16PSO { gemm = (p, 16, 32, 128, false) }
+            else if Linear.useGemm128(T: T, outDim: outDim), let p = gemm128x64PSO { gemm = (p, 128, 64, 256, true) }
+            else if Linear.useGemm64(T: T, outDim: outDim), let p = gemm64PSO { gemm = (p, 64, 64, 128, true) }
+            else if outDim >= 512, (T + 31) / 32 * ((outDim + 63) / 64) >= 32, let p = gemm32x64PSO { gemm = (p, 32, 64, 128, true) }
+            else if let p = gemmPSO { gemm = (p, 32, 32, 128, scales != nil) }
         }
         let tt = T == 1 ? 1 : prefillTT
         enc.setComputePipelineState(gemm?.pso ?? (T == 1 ? pso1 : psoN))
@@ -291,14 +349,17 @@ final class Linear {
         if let s = scales, let b = biases {
             enc.set(s, 1)
             enc.set(b, 2)
+            if gemm?.fusedArgs == true {
+                for slot in [6, 9] { enc.set(weight, slot); enc.set(s, slot + 1); enc.set(b, slot + 2) }
+            }
         }
         enc.set(x, xOffset, 3)
         enc.set(y, yOffset, 4)
         enc.params(MMParams(K: Int32(inDim), O: Int32(outDim), T: Int32(T), gs: Int32(groupSize),
-                            xStride: Int32(xStride), yStride: Int32(yStride)), 5)
+                            xStride: Int32(xStride), yStride: Int32(yStride), o1: Int32(outDim)), 5)
         if let gemm {
             enc.dispatchThreadgroups(MTLSize(width: (outDim + gemm.cols - 1) / gemm.cols, height: (T + gemm.rows - 1) / gemm.rows, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                                     threadsPerThreadgroup: MTLSize(width: gemm.threads, height: 1, depth: 1))
         } else {
             enc.dispatchThreadgroups(MTLSize(width: (outDim + rowsPerThreadgroup - 1) / rowsPerThreadgroup,
                                              height: (T + tt - 1) / tt, depth: 1),
@@ -1088,8 +1149,9 @@ public final class Transformer {
         addPSO = try gpu.pipeline("add_inplace")
         gateSigmoidPSO = c.attnOutputGate ? try gpu.pipeline("sigmoid_gate") : nil
         if c.isHybrid {
-            // Decode: 8 lanes per state row (1024 threads) unless MLXR_GDN_LPR says otherwise or the GPU
-            // cannot run that many threads per threadgroup.
+            // Decode and prefill share `lpr` (8 lanes per state row unless MLXR_GDN_LPR says
+            // otherwise or the GPU cannot run 1024 threads/TG), keeping prefill and token-by-token
+            // decode bit-identical in linear-attention layers.
             var lpr = Int(ProcessInfo.processInfo.environment["MLXR_GDN_LPR"] ?? "") ?? Self.gdnDefaultLPR
             if lpr != 4 && lpr != 8 { lpr = Self.gdnDefaultLPR }
             var step = try gpu.pipeline("gdn_step_\(lpr)")
@@ -1362,6 +1424,8 @@ public final class Transformer {
             if skipQKV {
             } else if layer.qkvFusable && Linear.canFuse(layer.qkv, T: T) {
                 Linear.encodeFusedDecode(enc, layer.qkv, x: xn, xStride: H, y: qkvBuf, yStride: qkvCols, T: T)
+            } else if Linear.canFuseGemm(layer.qkv, T: T) {
+                Linear.encodeFusedGemm(enc, layer.qkv, x: xn, xStride: H, y: qkvBuf, yStride: qkvCols, T: T)
             } else {
                 var col = 0   // q, k, v sections (or one fused qkv_proj)
                 for part in layer.qkv {
@@ -1385,6 +1449,7 @@ public final class Transformer {
                                      offset: Int32(offset), maxSeq: Int32(kv.cacheLen), traditional: c.ropeTraditional ? 1 : 0,
                                      rotDim: Int32(spec.rotDim), eps: c.rmsNormEps, hasNorm: layer.qNorm != nil ? 1 : 0,
                                      vNorm: c.valueNorm ? 1 : 0, kEqV: spec.kEqV ? 1 : 0, gateHeads: c.attnOutputGate ? Int32(nH) : 0), 6)
+            enc.setThreadgroupMemoryLength(D * 4, index: 0)
             // A KV-shared layer only prepares its queries.
             enc.dispatchThreadgroups(MTLSize(width: spec.hasOwnKV ? nH + 2 * nKV : nH, height: T, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: D, height: 1, depth: 1))
@@ -1440,8 +1505,9 @@ public final class Transformer {
                 enc.params(attnParams, 4)
                 enc.set(list, 0, 5)
                 enc.params(SIMD2<Int32>(Int32(plan.count), sp.listStride), 6)
-                enc.dispatchThreadgroups(MTLSize(width: nKV, height: Self.attnSplitVirtualSG / Self.attnSplitSG, depth: kernels.splitGroups),
-                                         threadsPerThreadgroup: MTLSize(width: Self.attnSplitSG * 32, height: 1, depth: 1))
+                let splitSG = D >= 256 ? 2 : Self.attnSplitSG
+                enc.dispatchThreadgroups(MTLSize(width: nKV, height: Self.attnSplitVirtualSG / splitSG, depth: kernels.splitGroups),
+                                         threadsPerThreadgroup: MTLSize(width: splitSG * 32, height: 1, depth: 1))
                 enc.setComputePipelineState(combine)
                 enc.set(partials, 0, 0)
                 enc.set(attnBuf, 0, 1)
@@ -1484,8 +1550,9 @@ public final class Transformer {
                 enc.set(kv.vCache!, 0, 2)
                 enc.set(partials, 0, 3)
                 enc.params(attnParams, 4)
-                enc.dispatchThreadgroups(MTLSize(width: nKV * T, height: Self.attnSplitVirtualSG / Self.attnSplitSG, depth: kernels.splitGroups),
-                                         threadsPerThreadgroup: MTLSize(width: Self.attnSplitSG * 32, height: 1, depth: 1))
+                let splitSG = D >= 256 ? 2 : Self.attnSplitSG
+                enc.dispatchThreadgroups(MTLSize(width: nKV * T, height: Self.attnSplitVirtualSG / splitSG, depth: kernels.splitGroups),
+                                         threadsPerThreadgroup: MTLSize(width: splitSG * 32, height: 1, depth: 1))
                 enc.setComputePipelineState(combine)
                 enc.set(partials, 0, 0)
                 enc.set(attnBuf, 0, 1)
@@ -1505,11 +1572,12 @@ public final class Transformer {
             }
             if let gatePSO = gateSigmoidPSO, !skipAttn, !gateDone {
                 // Qwen 3.5: attn · sigmoid(gate), the gate sitting after the q section of the projection row.
+                let n4 = (nH * D + 3) / 4
                 enc.setComputePipelineState(gatePSO)
                 enc.set(attnBuf, 0, 0)
                 enc.set(qkvBuf, nH * D * 4, 1)
                 enc.params(EWParams(n: 0, stride: Int32(qkvCols), cols: Int32(nH * D)), 2)
-                enc.dispatchThreads(MTLSize(width: nH * D, height: T, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                enc.dispatchThreads(MTLSize(width: n4, height: T, depth: 1), threadsPerThreadgroup: MTLSize(width: min(256, n4), height: 1, depth: 1))
             }
             }
 
@@ -1520,6 +1588,8 @@ public final class Transformer {
             if skipGateUp {
             } else if layer.gateUpFusable && Linear.canFuse(layer.gateUp, T: T) {
                 Linear.encodeFusedDecode(enc, layer.gateUp, x: xn, xStride: H, y: guBuf, yStride: 2 * I, T: T)
+            } else if Linear.canFuseGemm(layer.gateUp, T: T) {
+                Linear.encodeFusedGemm(enc, layer.gateUp, x: xn, xStride: H, y: guBuf, yStride: 2 * I, T: T)
             } else if layer.gateUp.count == 1 {
                 layer.gateUp[0].encode(enc, x: xn, xStride: H, y: guBuf, yStride: 2 * I, T: T)
             } else {
@@ -1527,12 +1597,13 @@ public final class Transformer {
                 layer.gateUp[1].encode(enc, x: xn, xStride: H, y: guBuf, yOffset: I * 4, yStride: 2 * I, T: T)
             }
             if !skipSilu {
+            let n4 = (I + 3) / 4
             enc.setComputePipelineState(siluPSO)
             enc.set(guBuf, 0, 0)
             enc.set(mlpBuf, 0, 1)
             enc.params(EWParams(n: 0, stride: Int32(2 * I), cols: Int32(I)), 2)
-            enc.dispatchThreads(MTLSize(width: I, height: T, depth: 1),
-                                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            enc.dispatchThreads(MTLSize(width: n4, height: T, depth: 1),
+                                threadsPerThreadgroup: MTLSize(width: min(256, n4), height: 1, depth: 1))
             }
             if !skipDown { layer.down.encode(enc, x: mlpBuf, xStride: I, y: tmp, yStride: H, T: T) }
 
@@ -1644,13 +1715,15 @@ public final class Transformer {
         enc.set(qkvBuf, 0, 0); enc.set(g.negA, 0, 1); enc.set(g.dtBias, 0, 2)
         enc.params(p, 3)
         enc.dispatchThreadgroups(MTLSize(width: d.numKeyHeads, height: T, depth: 1), threadsPerThreadgroup: MTLSize(width: 2 * D, height: 1, depth: 1))
-        // Two simdgroups (2 · 32 / LPR state rows) per threadgroup.
-        let rowsPerTG = 2 * 32 / k.lpr
+        // Eight simdgroups (256 threads) per threadgroup when supported and D is divisible by their
+        // rows, so BT = 8 tokens of (q, k) are cooperatively staged in threadgroup memory (1 float4/thread).
+        let scanSG = (k.scan.maxTotalThreadsPerThreadgroup >= 256 && 8 * 32 / k.lpr <= D && D % (8 * 32 / k.lpr) == 0) ? 8 : 2
+        let rowsPerTG = scanSG * 32 / k.lpr
         enc.setComputePipelineState(k.scan)
         enc.set(qkvBuf, 0, 0); enc.set(g.state, 0, 1)
         enc.params(p, 2)
         enc.dispatchThreadgroups(MTLSize(width: D / rowsPerTG, height: d.numValueHeads, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+                                 threadsPerThreadgroup: MTLSize(width: scanSG * 32, height: 1, depth: 1))
         enc.setComputePipelineState(k.norm)
         enc.set(qkvBuf, 0, 0); enc.set(g.normW, 0, 1); enc.set(attnBuf, 0, 2)
         enc.params(p, 3)
